@@ -1,5 +1,5 @@
 # This exact fixture owns Core 2026.11.2 as well as the test runners.
-pytest-homeassistant==2026.11.2
+pytest-homeassistant==2026.11.3
 # Upgrade the fixture to migrate Core; do not independently override its pins.
 pytest-cov==7.1.0
 ruff==0.17.6
