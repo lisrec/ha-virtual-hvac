@@ -64,6 +64,7 @@ class ControlInput:
     window_open_elapsed_seconds: float = 0.0
     ac_on_elapsed_seconds: float = math.inf
     ac_heating_supported: bool = False
+    ac_heat_assist_retry_after_seconds: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,16 +239,28 @@ class RoomController:
                 silent,
                 reason,
             )
-        output = (
-            OutputMode.HEAT_ASSIST
-            if (
-                rapid
-                and self._config.boost_ac_heat_assist
-                and self._config.ac_entity_ids
-                and inputs.ac_heating_supported
-            )
-            else OutputMode.HEAT
+        wants_assist = (
+            rapid
+            and self._config.boost_ac_heat_assist
+            and bool(self._config.ac_entity_ids)
+            and inputs.ac_heating_supported
         )
+        if (
+            wants_assist
+            and bool(self._config.heater_entity_ids)
+            and inputs.ac_heat_assist_retry_after_seconds is not None
+        ):
+            return ControlDecision(
+                OutputMode.HEAT,
+                True,
+                True,
+                None,
+                False,
+                False,
+                "ac_heat_assist_degraded",
+                inputs.ac_heat_assist_retry_after_seconds,
+            )
+        output = OutputMode.HEAT_ASSIST if wants_assist else OutputMode.HEAT
         return ControlDecision(
             output,
             True,

@@ -614,3 +614,110 @@ def test_no_decision_requests_heating_and_cooling_together() -> None:
         for temperature in (18.0, 22.0, 26.0):
             result = decide(mode, temperature=temperature)
             assert not (result.heat_demand and result.output_mode is OutputMode.COOL)
+
+
+@pytest.mark.parametrize("mode", [VirtualMode.HEAT, VirtualMode.AUTO])
+def test_boost_assist_backoff_degrades_to_primary_only_heat(mode: VirtualMode) -> None:
+    result = RoomController(room_config(boost_ac_heat_assist=True)).decide(
+        ControlInput(
+            mode=mode,
+            preset=Preset.BOOST,
+            target_temperature=22.0,
+            current_temperature=18.9,
+            window_configured=False,
+            window_open=False,
+            ac_off_elapsed_seconds=300.0,
+            mode_elapsed_seconds=300.0,
+            ac_heating_supported=True,
+            ac_heat_assist_retry_after_seconds=30,
+        ),
+        ControlMemory(),
+    )
+    assert result.output_mode is OutputMode.HEAT
+    assert result.heat_demand is True
+    assert result.heater_active is True
+    assert result.ac_target_temperature is None
+    assert result.rapid is False
+    assert result.silent is False
+    assert result.reason == "ac_heat_assist_degraded"
+    assert result.retry_after_seconds == 30
+
+
+def test_boost_assist_backoff_does_not_apply_to_ac_only_room() -> None:
+    result = RoomController(
+        room_config(heater_entity_ids=(), shared_heat_request=False, boost_ac_heat_assist=True)
+    ).decide(
+        ControlInput(
+            mode=VirtualMode.HEAT,
+            preset=Preset.BOOST,
+            target_temperature=22.0,
+            current_temperature=18.9,
+            window_configured=False,
+            window_open=False,
+            ac_off_elapsed_seconds=300.0,
+            mode_elapsed_seconds=300.0,
+            ac_heating_supported=True,
+            ac_heat_assist_retry_after_seconds=30,
+        ),
+        ControlMemory(),
+    )
+    assert result.output_mode is OutputMode.HEAT
+    assert result.heat_demand is False
+    assert result.ac_target_temperature == 22.0
+    assert result.rapid is True
+    assert result.reason == "heat_demand"
+
+
+def test_boost_assist_backoff_does_not_apply_to_shared_only_room() -> None:
+    result = RoomController(
+        room_config(heater_entity_ids=(), shared_heat_request=True, boost_ac_heat_assist=True)
+    ).decide(
+        ControlInput(
+            mode=VirtualMode.HEAT,
+            preset=Preset.BOOST,
+            target_temperature=22.0,
+            current_temperature=18.9,
+            window_configured=False,
+            window_open=False,
+            ac_off_elapsed_seconds=300.0,
+            mode_elapsed_seconds=300.0,
+            ac_heating_supported=True,
+            ac_heat_assist_retry_after_seconds=30,
+        ),
+        ControlMemory(),
+    )
+    assert result.output_mode is OutputMode.HEAT_ASSIST
+    assert result.heat_demand is True
+    assert result.heater_active is False
+    assert result.ac_target_temperature == 22.0
+    assert result.rapid is True
+    assert result.reason == "heat_demand"
+
+
+def test_boost_assist_backoff_preserves_window_open_delay_earliest_retry() -> None:
+    result = RoomController(
+        room_config(
+            window_entity_ids=("binary_sensor.window",),
+            window_open_delay_minutes=5,
+            boost_ac_heat_assist=True,
+        )
+    ).decide(
+        ControlInput(
+            mode=VirtualMode.HEAT,
+            preset=Preset.BOOST,
+            target_temperature=22.0,
+            current_temperature=18.9,
+            window_configured=True,
+            window_open=True,
+            ac_off_elapsed_seconds=300.0,
+            mode_elapsed_seconds=300.0,
+            window_open_elapsed_seconds=10.0,
+            ac_heating_supported=True,
+            ac_heat_assist_retry_after_seconds=25,
+        ),
+        ControlMemory(last_output_mode=OutputMode.HEAT, heating_active=True),
+    )
+    assert result.output_mode is OutputMode.HEAT
+    assert result.heat_demand is True
+    assert result.reason == "window_open_delay_active"
+    assert result.retry_after_seconds == 25

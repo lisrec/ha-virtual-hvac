@@ -18,21 +18,24 @@ from custom_components.virtual_hvac.runtime import ControllerRuntime
 async def test_downstream_value_error_neutralizes_demand_retries_and_recovers(
     hass, freezer, caplog, rejected_service
 ):
+    """Required AC path rejection stays fail-closed, retries with backoff, and recovers."""
     register_devices(hass)
     set_climate(hass, target=19)
     controller = ControllerRuntime(
         hass,
         "schema-rejection",
         ControllerConfig(name="Schema rejection", shared_heat_source_entity_id=None),
-        {"room": room_config(ac_entity_ids=("climate.ac",), boost_ac_heat_assist=True)},
+        {
+            "room": room_config(
+                ac_entity_ids=("climate.ac",),
+                heater_entity_ids=(),
+                shared_heat_request=False,
+            )
+        },
     )
     await controller.async_start()
     await controller.async_finish_startup()
     room = controller.rooms["room"]
-    await room.async_set_mode(VirtualMode.HEAT)
-    await hass.async_block_till_done()
-    assert room.heat_demand and controller.aggregate_heat_demand
-    assert hass.states.get("switch.heater").state == "on"
     attempts = 0
     reject = True
     calls = []
@@ -60,13 +63,13 @@ async def test_downstream_value_error_neutralizes_demand_retries_and_recovers(
 
     def assert_failed_closed():
         assert room.mode is VirtualMode.HEAT
-        assert room.preset is Preset.BOOST
+        assert room.preset is Preset.COMFORT
         assert room.target_temperature == 22
         assert room.decision.output_mode is OutputMode.OFF
         assert room.decision.ac_target_temperature is None
         assert not room.heat_demand and not controller.aggregate_heat_demand
         assert not room.decision.heater_active
-        assert room.status == "ac_heat_assist_not_confirmed"
+        assert room.status == "ac_heat_not_confirmed"
         assert room.physical_status == "outputs_neutral_after_failure"
         assert room._cancel_timer is not None
         assert not room._lock.locked() and not room._actuating
@@ -74,7 +77,7 @@ async def test_downstream_value_error_neutralizes_demand_retries_and_recovers(
         assert all(hass.states.get(eid).state == "off" for eid in room.config.output_entity_ids())
 
     try:
-        await room.async_set_preset(Preset.BOOST)
+        await room.async_set_mode(VirtualMode.HEAT)
         await hass.async_block_till_done()
         assert attempts == 1
         assert_failed_closed()
@@ -94,16 +97,108 @@ async def test_downstream_value_error_neutralizes_demand_retries_and_recovers(
         async_fire_time_changed(hass, utcnow())
         await hass.async_block_till_done()
         assert attempts == 3
-        assert room.decision.output_mode is OutputMode.HEAT_ASSIST
-        assert room.heat_demand and controller.aggregate_heat_demand
+        assert room.decision.output_mode is OutputMode.HEAT
+        assert not room.heat_demand and not controller.aggregate_heat_demand
         assert room.physical_status == "outputs_confirmed"
-        assert hass.states.get("switch.heater").state == "on"
         assert hass.states.get("climate.ac").state == "heat"
         assert hass.states.get("climate.ac").attributes["temperature"] == 22
         if rejected_service == "set_temperature":
             assert any(data.get("hvac_mode") == "off" for _, data in calls)
         assert room._cancel_timer is None
         assert room._command_failures == 0
+        assert not [record for record in caplog.records if record.levelno >= 40]
+    finally:
+        reject = False
+        assert await controller.async_stop()
+
+
+@pytest.mark.parametrize("rejected_service", ["set_hvac_mode", "set_temperature"])
+async def test_downstream_value_error_on_optional_boost_assist_degrades_and_recovers(
+    hass, freezer, caplog, rejected_service
+):
+    """Optional BOOST AC assist rejection keeps primary heat active, retries, and recovers."""
+    register_devices(hass)
+    set_climate(hass, target=19)
+    controller = ControllerRuntime(
+        hass,
+        "schema-rejection-boost",
+        ControllerConfig(name="Schema rejection boost", shared_heat_source_entity_id=None),
+        {"room": room_config(ac_entity_ids=("climate.ac",), boost_ac_heat_assist=True)},
+    )
+    await controller.async_start()
+    await controller.async_finish_startup()
+    room = controller.rooms["room"]
+    await room.async_set_mode(VirtualMode.HEAT)
+    await hass.async_block_till_done()
+    assert room.heat_demand and controller.aggregate_heat_demand
+    assert hass.states.get("switch.heater").state == "on"
+    attempts = 0
+    reject = True
+    calls = []
+
+    async def climate(call):
+        nonlocal attempts
+        entity_id = call.data["entity_id"]
+        old = hass.states.get(entity_id)
+        calls.append((call.service, dict(call.data)))
+        if call.service == rejected_service and call.data.get("hvac_mode") != "off":
+            attempts += 1
+            if reject:
+                raise ValueError("Downstream command does not satisfy parameter schema")
+        if call.service == "set_hvac_mode":
+            hass.states.async_set(entity_id, call.data["hvac_mode"], old.attributes)
+        else:
+            hass.states.async_set(
+                entity_id, old.state, old.attributes | {"temperature": call.data["temperature"]}
+            )
+
+    for service in ("set_hvac_mode", "set_temperature"):
+        hass.services.async_register("climate", service, climate)
+
+    def assert_degraded_primary():
+        assert room.mode is VirtualMode.HEAT
+        assert room.preset is Preset.BOOST
+        assert room.target_temperature == 22
+        assert room.decision.output_mode is OutputMode.HEAT
+        assert room.decision.ac_target_temperature is None
+        assert room.heat_demand and controller.aggregate_heat_demand
+        assert room.decision.heater_active
+        assert room.status == "ac_heat_assist_degraded"
+        assert room.physical_status == "outputs_degraded_primary_only"
+        assert room._cancel_timer is not None
+        assert not room._lock.locked() and not room._actuating
+        assert room._ready and not room._stopping
+        assert hass.states.get("switch.heater").state == "on"
+        assert hass.states.get("climate.ac").state == "off"
+
+    try:
+        await room.async_set_preset(Preset.BOOST)
+        await hass.async_block_till_done()
+        assert attempts == 1
+        assert_degraded_primary()
+        assert any(data.get("hvac_mode") == "off" for _, data in calls)
+        freezer.tick(timedelta(seconds=29))
+        async_fire_time_changed(hass, utcnow())
+        await hass.async_block_till_done()
+        assert attempts == 1  # No busy loop / repeated uncaught reconcile tasks.
+        freezer.tick(timedelta(seconds=2))
+        async_fire_time_changed(hass, utcnow())
+        await hass.async_block_till_done()
+        assert attempts == 2
+        assert_degraded_primary()
+        reject = False
+        freezer.tick(timedelta(seconds=61))
+        async_fire_time_changed(hass, utcnow())
+        await hass.async_block_till_done()
+        assert attempts == 3
+        assert room.decision.output_mode is OutputMode.HEAT_ASSIST
+        assert room.heat_demand and controller.aggregate_heat_demand
+        assert room.physical_status == "outputs_confirmed"
+        assert hass.states.get("switch.heater").state == "on"
+        assert hass.states.get("climate.ac").state == "heat"
+        assert hass.states.get("climate.ac").attributes["temperature"] == 22
+        assert room._cancel_timer is None
+        assert room._assist_failures == 0
         assert not [record for record in caplog.records if record.levelno >= 40]
     finally:
         reject = False
