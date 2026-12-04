@@ -26,7 +26,10 @@ async def test_other_temperature_source_expiry_is_not_hidden_by_equal_report(has
     room = RoomRuntime(
         hass,
         "multi-source",
-        config(temperature_sensor_entity_ids=("sensor.audit_temp", "sensor.second")),
+        config(
+            temperature_sensor_entity_ids=("sensor.audit_temp", "sensor.second"),
+            temperature_sensor_max_age_seconds=300,
+        ),
         Mock(),
     )
     await room.async_start()
@@ -239,7 +242,7 @@ async def test_non_equivalent_temperature_events_always_reconcile(
 async def test_equal_report_after_source_expiry_still_reconciles(hass, freezer, source_age):
     """An expired old sample is not an unchanged effective input, even before its timer runs."""
     set_authoritative_states(hass)
-    room = make_room(hass)
+    room = make_room(hass, temperature_sensor_max_age_seconds=300)
     await room.async_start()
     assert await room.async_finish_startup()
     await hass.async_block_till_done()
@@ -297,7 +300,7 @@ async def test_attribute_report_does_not_postpone_real_protection_retry(hass, fr
 
 async def test_attribute_report_preserves_protection_retry_and_refreshes_expiry(hass, freezer):
     switches(hass)
-    room = RoomRuntime(hass, "report", config(), Mock())
+    room = RoomRuntime(hass, "report", config(temperature_sensor_max_age_seconds=300), Mock())
     await room.async_start()
     assert await room.async_finish_startup()
     await room.async_set_mode(VirtualMode.HEAT)

@@ -63,7 +63,7 @@ No physical output may be reused by another room or by the controller relay. Rap
 
 ### Temperature sensors
 
-At setup, every selected sensor must exist and report either a temperature device class or Celsius, Fahrenheit, or Kelvin. At runtime, valid finite fresh readings are converted to Celsius and averaged. A reading older than the configured maximum age is excluded. If no valid fresh reading remains, the room stays logically unavailable and demand is off.
+At setup, every selected sensor must exist and report either a temperature device class or Celsius, Fahrenheit, or Kelvin. At runtime, usable finite readings are converted to Celsius and averaged arithmetically. Missing, unknown, unavailable, non-numeric, NaN, infinite, or unsupported-unit peers are skipped while at least one configured source remains usable, so losing one sensor does not interrupt room operation or unload the integration. When `temperature_sensor_max_age_seconds` is explicitly configured, readings older than that limit are excluded; by default it is unset so infrequently reporting TRVs, thermometers, and powered-off air conditioners remain usable. Only when no usable reading remains in a room does that room fail closed (`no_valid_temperature`, outputs neutralized to off, heat demand false) while remaining reachable to inspect status, update intent, and recover automatically as soon as any source returns. Unrelated rooms and the controller entry continue operating normally.
 
 ### AC output
 
@@ -95,7 +95,7 @@ Select every window sensor that belongs to the room. Any explicit open state sta
 | Heat/cool reversal guard | 300 seconds | 0–86400 seconds | Delay a transition between heating and cooling paths. |
 | TRV target offset | 1.0 degrees | 0–5.0 | Added to the virtual target sent to a heating climate entity. |
 | Allow AC heat assist in boost | On | Boolean | Allows boost to request AC heat at the normal target alongside local primary heating or a shared-CO request when every selected AC reports heat support. Explicit false remains authoritative. |
-| Temperature reading maximum age | 300 seconds | 1–604800 seconds | Excludes readings older than this interval. |
+| Temperature reading maximum age | Disabled (empty) | 1–604800 seconds (optional) | When set, excludes readings older than this interval. Leave empty so infrequent TRV or powered-off AC telemetry stays usable. |
 
 The virtual target range is 5–35 degrees with a 0.5-degree step. New rooms start at 22.0 degrees; restored rooms keep their last target.
 

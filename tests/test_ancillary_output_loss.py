@@ -78,7 +78,7 @@ async def test_ancillary_output_loss_withdraws_prior_heat_on_success_or_failure(
         assert room._cancel_timer is not None
         assert room.mode is VirtualMode.HEAT
         assert room.target_temperature == 22
-        assert room.config.temperature_sensor_max_age_seconds == 300
+        assert room.config.temperature_sensor_max_age_seconds is None
     finally:
         release.set()
         await asyncio.gather(pending, return_exceptions=True)

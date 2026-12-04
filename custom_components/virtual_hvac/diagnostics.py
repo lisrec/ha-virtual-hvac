@@ -142,6 +142,7 @@ def _room_diagnostics(config: RoomConfig, runtime: RoomRuntime | None) -> dict[s
         decision = runtime.decision
         result["runtime"] = {
             "available": runtime.available,
+            "valid_temperature_sensor_count": runtime.valid_temperature_sensor_count,
             "mode": _safe_category(runtime.mode, _SAFE_MODES),
             "preset": _safe_category(runtime.preset, _SAFE_PRESETS),
             "output_mode": _safe_category(decision.output_mode, _SAFE_OUTPUT_MODES),

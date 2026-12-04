@@ -210,7 +210,7 @@ def _room_fields(defaults: Mapping[str, Any] | None = None) -> dict[vol.Marker, 
         ): BooleanSelector(),
         vol.Optional(
             CONF_TEMPERATURE_MAX_AGE,
-            description={"suggested_value": values.get(CONF_TEMPERATURE_MAX_AGE, 300)},
+            description={"suggested_value": values.get(CONF_TEMPERATURE_MAX_AGE)},
         ): _number_selector(1, 604_800, 1, "s"),
     }
 
@@ -224,7 +224,7 @@ class VirtualHVACConfigFlow(ConfigFlow, domain=DOMAIN):
     """Configure the singleton Virtual HVAC controller."""
 
     VERSION = 1
-    MINOR_VERSION = 5
+    MINOR_VERSION = 6
 
     @classmethod
     @callback

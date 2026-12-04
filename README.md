@@ -10,7 +10,7 @@ Virtual HVAC is a local Home Assistant custom integration that presents one virt
 - One controller entry with independently managed room subentries.
 - One virtual climate entity, one heat-demand binary sensor, and one controller-status sensor per room.
 - Controller-level aggregate heat demand and shared heat-source status entities.
-- Temperature averaging with unit conversion and bounded reading freshness.
+- Temperature averaging across one or more sources with unit conversion, single-source fault tolerance, and optional reading-age enforcement.
 - Heating and cooling hysteresis in automatic mode.
 - Multi-sensor window interlock with configurable per-room open-window grace periods, optional compressor minimum-on/minimum-off timing, and heat/cool reversal timing.
 - Comfort, boost, and sleep presets.

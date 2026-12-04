@@ -65,7 +65,10 @@ def fake_room(output: OutputMode, *, status: str = "test") -> SimpleNamespace:
         subentry_id="room-id",
         config=config,
         available=True,
+        recovering=False,
         command_available=True,
+        valid_temperature_sensor_count=1,
+        configured_temperature_sensor_count=len(config.temperature_sensor_entity_ids),
         current_temperature=21.0,
         target_temperature=22.0,
         mode=VirtualMode.OFF,
@@ -119,17 +122,33 @@ def test_climate_capabilities_omit_unavailable_fan_and_swing_modes(hass) -> None
 
 
 def test_climate_attributes_count_only_authoritative_temperature_sources(hass) -> None:
-    room = fake_room(OutputMode.OFF)
-    room.config = room_config(
-        ac_entity_ids=("climate.ac",),
-        temperature_sensor_entity_ids=("sensor.good", "sensor.unknown", "sensor.missing"),
+    from unittest.mock import Mock
+
+    from custom_components.virtual_hvac.runtime import RoomRuntime
+
+    room = RoomRuntime(
+        hass,
+        "room-id",
+        room_config(
+            ac_entity_ids=("climate.ac",),
+            temperature_sensor_entity_ids=(
+                "sensor.good",
+                "sensor.unknown",
+                "sensor.bad",
+                "sensor.missing",
+            ),
+        ),
+        Mock(),
     )
     entity = VirtualRoomClimate("entry-id", room)
     entity.hass = hass
     hass.states.async_set("sensor.good", "21")
     hass.states.async_set("sensor.unknown", STATE_UNKNOWN)
+    hass.states.async_set("sensor.bad", "not-a-number")
 
-    assert entity.extra_state_attributes["valid_temperature_sensor_count"] == 1
+    attrs = entity.extra_state_attributes
+    assert attrs["valid_temperature_sensor_count"] == 1
+    assert attrs["configured_temperature_sensor_count"] == 4
 
 
 @pytest.mark.asyncio

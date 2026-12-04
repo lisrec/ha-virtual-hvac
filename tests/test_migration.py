@@ -11,7 +11,7 @@ from custom_components.virtual_hvac.const import DOMAIN, SUBENTRY_ROOM, WindowOp
 
 
 @pytest.mark.asyncio
-async def test_migrate_legacy_settings_to_minor_version_five(hass) -> None:
+async def test_migrate_legacy_settings_to_minor_version_six(hass) -> None:
     room = ConfigSubentry(
         data=MappingProxyType(
             {
@@ -51,7 +51,7 @@ async def test_migrate_legacy_settings_to_minor_version_five(hass) -> None:
     assert await async_migrate_entry(hass, entry)
 
     assert entry.version == 1
-    assert entry.minor_version == 5
+    assert entry.minor_version == 6
     assert dict(entry.data) == {
         "name": "Virtual HVAC",
         "shared_heat_source_entity_id": "switch.heat_source",
@@ -70,6 +70,7 @@ async def test_migrate_legacy_settings_to_minor_version_five(hass) -> None:
     assert migrated_room.data["heater_entity_ids"] == []
     assert migrated_room.data["window_open_behavior"] == WindowOpenBehavior.TURN_OFF_HVAC
     assert migrated_room.data["window_open_delay_minutes"] == 5.0
+    assert migrated_room.data["temperature_sensor_max_age_seconds"] is None
 
 
 @pytest.mark.asyncio
@@ -99,13 +100,14 @@ async def test_migrate_minor_two_room_without_window_to_empty_list(hass) -> None
 
     assert await async_migrate_entry(hass, entry)
 
-    assert entry.minor_version == 5
+    assert entry.minor_version == 6
     migrated_room = next(iter(entry.subentries.values()))
     assert migrated_room.data["window_entity_ids"] == []
     assert migrated_room.data["ac_entity_ids"] == ["climate.ac"]
     assert migrated_room.data["heater_entity_ids"] == []
     assert migrated_room.data["window_open_behavior"] == WindowOpenBehavior.TURN_OFF_HVAC
     assert migrated_room.data["window_open_delay_minutes"] == 5.0
+    assert migrated_room.data["temperature_sensor_max_age_seconds"] is None
 
 
 @pytest.mark.asyncio
@@ -140,7 +142,7 @@ async def test_migrate_multiple_rooms_and_remain_idempotent(hass) -> None:
     first_result = [dict(room.data) for room in entry.subentries.values()]
     assert await async_migrate_entry(hass, entry)
 
-    assert entry.minor_version == 5
+    assert entry.minor_version == 6
     assert [dict(room.data) for room in entry.subentries.values()] == first_result
     assert sorted(room["window_entity_ids"] for room in first_result) == [
         ["binary_sensor.window_0"],
@@ -199,7 +201,7 @@ async def test_resume_partially_completed_window_migration(hass) -> None:
     assert await async_migrate_entry(hass, entry)
 
     rooms = {room.title: room.data for room in entry.subentries.values()}
-    assert entry.minor_version == 5
+    assert entry.minor_version == 6
     assert rooms["Room A"]["window_entity_ids"] == [
         "binary_sensor.window_a1",
         "binary_sensor.window_a2",
@@ -248,7 +250,7 @@ async def test_migrate_minor_three_preserves_existing_delay_choices(hass) -> Non
 
     assert await async_migrate_entry(hass, entry)
 
-    assert entry.minor_version == 5
+    assert entry.minor_version == 6
     assert entry.data["enable_safe_heating_delay"] is False
     assert entry.data["minimum_seconds_heating_on"] == 13
     assert entry.data["minimum_seconds_heating_off"] == 14
@@ -259,3 +261,86 @@ async def test_migrate_minor_three_preserves_existing_delay_choices(hass) -> Non
     assert migrated_room.data["window_open_delay_minutes"] == 7.0
     assert migrated_room.data["ac_entity_ids"] == ["climate.ac"]
     assert migrated_room.data["heater_entity_ids"] == ["climate.trv"]
+
+
+@pytest.mark.asyncio
+async def test_migrate_minor_five_maps_stored_300_to_none_and_preserves_custom_values(
+    hass,
+) -> None:
+    legacy_300 = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                "name": "Office",
+                "temperature_sensor_entity_ids": ["sensor.temperature_office"],
+                "ac_entity_ids": ["climate.ac_office"],
+                "heater_entity_ids": [],
+                "window_entity_ids": [],
+                "temperature_sensor_max_age_seconds": 300,
+            }
+        ),
+        subentry_type=SUBENTRY_ROOM,
+        title="Office",
+        unique_id="office",
+    )
+    custom_120 = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                "name": "Bedroom",
+                "temperature_sensor_entity_ids": ["sensor.temperature_bedroom"],
+                "ac_entity_ids": ["climate.ac_bedroom"],
+                "heater_entity_ids": [],
+                "window_entity_ids": [],
+                "temperature_sensor_max_age_seconds": 120,
+            }
+        ),
+        subentry_type=SUBENTRY_ROOM,
+        title="Bedroom",
+        unique_id="bedroom",
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Virtual HVAC",
+        version=1,
+        minor_version=5,
+        data={"name": "Virtual HVAC"},
+        subentries_data=[legacy_300.as_dict(), custom_120.as_dict()],
+    )
+    entry.add_to_hass(hass)
+
+    assert await async_migrate_entry(hass, entry)
+    assert entry.minor_version == 6
+    by_title = {room.title: room.data for room in entry.subentries.values()}
+    assert by_title["Office"]["temperature_sensor_max_age_seconds"] is None
+    assert by_title["Bedroom"]["temperature_sensor_max_age_seconds"] == 120
+
+
+@pytest.mark.asyncio
+async def test_minor_six_preserves_explicit_300_second_freshness(hass) -> None:
+    room = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                "name": "Office",
+                "temperature_sensor_entity_ids": ["sensor.temperature"],
+                "ac_entity_ids": ["climate.ac"],
+                "heater_entity_ids": [],
+                "window_entity_ids": [],
+                "temperature_sensor_max_age_seconds": 300,
+            }
+        ),
+        subentry_type=SUBENTRY_ROOM,
+        title="Office",
+        unique_id="office",
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Virtual HVAC",
+        version=1,
+        minor_version=6,
+        data={"name": "Virtual HVAC"},
+        subentries_data=[room.as_dict()],
+    )
+    entry.add_to_hass(hass)
+
+    assert await async_migrate_entry(hass, entry)
+    assert entry.minor_version == 6
+    assert next(iter(entry.subentries.values())).data["temperature_sensor_max_age_seconds"] == 300

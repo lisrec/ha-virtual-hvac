@@ -44,7 +44,7 @@ async def test_temperature_expiry_stops_heat_and_aggregate_without_source_event(
         hass,
         "audit",
         ControllerConfig(name="Audit", shared_heat_source_entity_id="switch.shared"),
-        {"room": config()},
+        {"room": config(temperature_sensor_max_age_seconds=300)},
     )
     room = controller.rooms["room"]
     await room.async_start()
@@ -73,7 +73,10 @@ async def test_expired_temperature_withdraws_aggregate_before_off_acknowledgemen
 ):
     switches(hass)
     controller = ControllerRuntime(
-        hass, "audit", ControllerConfig(name="Audit"), {"room": config()}
+        hass,
+        "audit",
+        ControllerConfig(name="Audit"),
+        {"room": config(temperature_sensor_max_age_seconds=300)},
     )
     room = controller.rooms["room"]
     assert await room.async_finish_startup()
@@ -90,7 +93,7 @@ async def test_expired_temperature_withdraws_aggregate_before_off_acknowledgemen
 @pytest.mark.asyncio
 async def test_unchanged_temperature_report_reschedules_only_freshness(hass, freezer):
     switches(hass)
-    room = RoomRuntime(hass, "audit", config(), Mock())
+    room = RoomRuntime(hass, "audit", config(temperature_sensor_max_age_seconds=300), Mock())
     await room.async_start()
     assert await room.async_finish_startup()
     await room.async_set_mode(VirtualMode.HEAT)
@@ -119,7 +122,7 @@ async def test_unchanged_temperature_report_reschedules_only_freshness(hass, fre
 @pytest.mark.asyncio
 async def test_unchanged_report_recovers_after_freshness_shutdown(hass, freezer):
     switches(hass)
-    room = RoomRuntime(hass, "audit", config(), Mock())
+    room = RoomRuntime(hass, "audit", config(temperature_sensor_max_age_seconds=300), Mock())
     await room.async_start()
     assert await room.async_finish_startup()
     await room.async_set_mode(VirtualMode.HEAT)
@@ -332,6 +335,7 @@ async def test_each_source_expiry_recomputes_the_remaining_fresh_mean(hass, free
         "audit",
         config(
             temperature_sensor_entity_ids=("sensor.audit_temp", "sensor.second"),
+            temperature_sensor_max_age_seconds=300,
         ),
         Mock(),
     )
@@ -361,7 +365,7 @@ async def test_unbounded_freshness_has_no_timer_and_stop_cancels_bounded_timer(h
     assert await room.async_finish_startup()
     assert room._cancel_freshness_timer is None
     await room.async_stop()
-    bounded = RoomRuntime(hass, "bounded", config(), Mock())
+    bounded = RoomRuntime(hass, "bounded", config(temperature_sensor_max_age_seconds=300), Mock())
     await bounded.async_start()
     assert await bounded.async_finish_startup()
     assert bounded._cancel_freshness_timer is not None

@@ -6,6 +6,15 @@ Migrate from an existing HVAC control arrangement without allowing two controlle
 
 Virtual HVAC has an internal startup-disarmed barrier but no user-selectable long-running shadow mode. A safe migration therefore uses non-physical test outputs for shadow observation and a separate, vendor-approved physical isolation step for first commissioning.
 
+## Upgrade from 0.7.11 to 0.7.12
+
+Home Assistant migrates existing rooms from minor version 5 (and earlier) to minor version 6 before setup:
+
+- rooms whose stored `temperature_sensor_max_age_seconds` is `300` (or omitted/`null`) are migrated to `null` (disabled), so infrequently reporting TRVs, thermometers, and powered-off air conditioners do not trigger 5-minute shutdowns. Because 0.7.11 forced/suggested `300` seconds in the UI and storage cannot distinguish the legacy default from a manual entry, even a deliberately selected legacy `300`-second value is cleared during migration and must be re-entered after upgrade if strict 300-second freshness is desired;
+- any explicit non-300 freshness interval (for example 60, 120, 600, or 3600 seconds) is preserved unchanged;
+- rooms created or reconfigured on 0.7.12 (minor version 6) can opt into any strict freshness interval from 1 to 604800 seconds (including 300 seconds, which is preserved once at minor version 6) or leave the field empty to disable it;
+- room identifiers, outputs, targets, modes, presets, window settings, and protection delays are unchanged.
+
 ## Upgrade from 0.4.0 to 0.4.1
 
 If a physical AC, TRV, or shared heat-source entity is temporarily `unknown` or `unavailable` during Home Assistant startup, Virtual HVAC keeps the startup barrier disarmed and enters Home Assistant's automatic `SETUP_RETRY` state. Once the required physical states become authoritative, Home Assistant retries setup and loads the integration without manual reconfigure or reload.
