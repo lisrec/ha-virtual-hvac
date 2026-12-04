@@ -63,4 +63,4 @@ class RoomHeatDemand(VirtualHVACRoomEntity, BinarySensorEntity):
     @property
     @override
     def available(self) -> bool:
-        return self.room.available
+        return self.room.command_available

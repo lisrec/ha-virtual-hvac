@@ -155,10 +155,11 @@ async def test_diagnostics_redact_identifiers_but_expose_safe_structure(hass) ->
                     "mode_reversal_guard_seconds": 240,
                     "trv_target_offset": 1.0,
                     "boost_ac_heat_assist": False,
-                    "temperature_sensor_max_age_seconds": 300,
+                    "temperature_sensor_max_age_seconds": None,
                 },
                 "runtime": {
                     "available": True,
+                    "valid_temperature_sensor_count": 1,
                     "mode": "heat",
                     "preset": "sleep",
                     "output_mode": "heat",

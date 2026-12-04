@@ -150,7 +150,10 @@ async def test_shared_boost_safety_withdraws_ac_and_aggregate_demand(hass, freez
     shared_devices(hass)
     hass.states.async_set("binary_sensor.window", "off")
     runtime, room = await start_shared_controller(
-        hass, window_entity_ids=("binary_sensor.window",), window_open_delay_minutes=0
+        hass,
+        window_entity_ids=("binary_sensor.window",),
+        window_open_delay_minutes=0,
+        temperature_sensor_max_age_seconds=300 if stop == "expiry" else None,
     )
     try:
         await activate_boost(hass, room)

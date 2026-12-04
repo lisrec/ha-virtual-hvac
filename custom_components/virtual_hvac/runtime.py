@@ -23,6 +23,7 @@ from homeassistant.core import (
     State,
     callback,
 )
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util.dt import utcnow
 from homeassistant.util.unit_conversion import TemperatureConverter
@@ -94,6 +95,7 @@ class RoomRuntime:
         self._command_failures = 0
         self._assist_failures = 0
         self._assist_retry_at: datetime | None = None
+        self._last_temperature_snapshot: tuple[tuple[str, float], ...] = ()
 
     @property
     def _output_timestamp_key(self) -> str:
@@ -142,7 +144,7 @@ class RoomRuntime:
             if self.config.ac_entity_ids:
                 self._timestamps.record(self._ac_timestamp_key)
             self._timestamps.record(self._output_timestamp_key)
-            if not await self._inputs_authoritative():
+            if not await self._startup_inputs_authoritative():
                 self.physical_status = "startup_inputs_not_authoritative"
                 self.decision = replace(self.decision, reason="startup_inputs_not_authoritative")
                 self._publish()
@@ -240,17 +242,23 @@ class RoomRuntime:
 
     @callback
     def _async_temperature_reported(self, event: Event[EventStateReportedData]) -> None:
+        if self._stopping:
+            return
+        now = utcnow()
+        snapshot = self._valid_temperature_snapshot(now)
+        snapshot_changed = snapshot != self._last_temperature_snapshot
         # Unchanged reports refresh freshness, not protection timers or actuation.
-        self._schedule_freshness_timer()
-        if (
-            self._ready
-            and not self._stopping
-            and self.decision.reason == "no_valid_temperature"
-            and self.current_temperature is not None
-        ):
-            self.hass.async_create_task(
-                self.async_evaluate(), f"Virtual HVAC source recovered {self.subentry_id}"
-            )
+        self._schedule_freshness_timer(now)
+        if self._ready:
+            if snapshot_changed or (
+                self.decision.reason == "no_valid_temperature" and bool(snapshot)
+            ):
+                self.hass.async_create_task(
+                    self.async_evaluate(), f"Virtual HVAC source recovered {self.subentry_id}"
+                )
+        elif self._recovering_superseded and snapshot_changed:
+            self._last_temperature_snapshot = snapshot
+            self._notify()
 
     @callback
     def _async_source_changed(self, event: Event[EventStateChangedData]) -> None:
@@ -266,19 +274,28 @@ class RoomRuntime:
                     f"Virtual HVAC shutdown recovery {self.subentry_id}",
                 )
             return
+        if self._recovering_superseded:
+            if event.data["entity_id"] in self.config.temperature_sensor_entity_ids:
+                now = utcnow()
+                self._last_temperature_snapshot = self._valid_temperature_snapshot(now)
+                self._schedule_freshness_timer(now)
+                self._notify()
+            return
         if not self._ready or self._stopping:
             return
-        if (
-            len(self.config.temperature_sensor_entity_ids) == 1
-            and event.data["entity_id"] in self.config.temperature_sensor_entity_ids
-            and self.decision.reason != "no_valid_temperature"
-            and self._temperature_sample_unchanged(
-                event.data.get("old_state"), event.data["new_state"]
-            )
-        ):
-            # Forced/attribute-only state_changed reports are freshness, not new intent.
-            self._schedule_freshness_timer()
-            return
+        if event.data["entity_id"] in self.config.temperature_sensor_entity_ids:
+            now = utcnow()
+            snapshot = self._valid_temperature_snapshot(now)
+            if (
+                snapshot == self._last_temperature_snapshot
+                and self.decision.reason != "no_valid_temperature"
+                and self._temperature_sample_unchanged(
+                    event.data.get("old_state"), event.data["new_state"], now
+                )
+            ):
+                # Forced/attribute-only state_changed reports are freshness, not new intent.
+                self._schedule_freshness_timer(now)
+                return
         if event.data["entity_id"] in self.config.output_entity_ids():
             old = event.data["old_state"]
             new = event.data["new_state"]
@@ -297,7 +314,9 @@ class RoomRuntime:
             self.async_evaluate(), f"Virtual HVAC room update {self.subentry_id}"
         )
 
-    def _temperature_sample_unchanged(self, old: State | None, new: State | None) -> bool:
+    def _temperature_sample_unchanged(
+        self, old: State | None, new: State | None, now: datetime | None = None
+    ) -> bool:
         """Recognize only equal, valid, still-fresh samples in the same source unit."""
         if old is None or new is None:
             return False
@@ -313,47 +332,78 @@ class RoomRuntime:
                 return False
             if unit is not None:
                 value = TemperatureConverter.convert(value, unit, "°C")
-        except TypeError, ValueError:
+        except HomeAssistantError, TypeError, ValueError:
             return False
         max_age = self.config.temperature_sensor_max_age_seconds
+        current = utcnow() if now is None else now
+        reported = getattr(old, "last_reported", old.last_updated)
         return math.isfinite(value) and (
-            max_age is None or (utcnow() - old.last_reported).total_seconds() < max_age
+            max_age is None or (current - reported).total_seconds() < max_age
         )
 
-    def _valid_temperature_values(self) -> list[object]:
-        now = utcnow()
-        values: list[object] = []
+    @staticmethod
+    def _parse_temperature_state(state: State | None) -> float | None:
+        """Parse and normalize one usable finite Celsius temperature reading."""
+        if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            return None
+        source_unit = state.attributes.get("unit_of_measurement")
+        if source_unit not in (None, *TemperatureConverter.VALID_UNITS):
+            return None
+        try:
+            value = float(state.state)
+            if not math.isfinite(value):
+                return None
+            if source_unit is not None:
+                value = TemperatureConverter.convert(value, source_unit, "°C")
+        except HomeAssistantError, TypeError, ValueError:
+            return None
+        return value if math.isfinite(value) else None
+
+    def _valid_temperature_snapshot(
+        self, now: datetime | None = None
+    ) -> tuple[tuple[str, float], ...]:
+        current = utcnow() if now is None else now
+        max_age = self.config.temperature_sensor_max_age_seconds
+        usable: list[tuple[str, float]] = []
         for entity_id in self.config.temperature_sensor_entity_ids:
             state = self.hass.states.get(entity_id)
-            if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            value = self._parse_temperature_state(state)
+            if value is None or state is None:
                 continue
-            max_age = self.config.temperature_sensor_max_age_seconds
             reported = getattr(state, "last_reported", state.last_updated)
-            if max_age is not None and (now - reported).total_seconds() >= max_age:
+            if max_age is not None and (current - reported).total_seconds() >= max_age:
                 continue
-            source_unit = state.attributes.get("unit_of_measurement")
-            try:
-                value = float(state.state)
-                if source_unit is not None:
-                    value = TemperatureConverter.convert(value, source_unit, "°C")
-            except TypeError, ValueError:
-                continue
-            values.append(value)
-        return values
+            usable.append((entity_id, value))
+        return tuple(usable)
+
+    @property
+    def valid_temperature_sensor_count(self) -> int:
+        """Return the number of currently usable temperature sources."""
+        return len(self._valid_temperature_snapshot())
+
+    @property
+    def configured_temperature_sensor_count(self) -> int:
+        """Return the number of configured temperature sources."""
+        return len(self.config.temperature_sensor_entity_ids)
 
     @property
     def current_temperature(self) -> float | None:
         """Return a fresh mean normalized to Celsius."""
-        return average_valid_temperatures(self._valid_temperature_values())
+        return average_valid_temperatures(value for _, value in self._valid_temperature_snapshot())
 
     @property
     def available(self) -> bool:
         return self.current_temperature is not None and self._ready
 
     @property
+    def recovering(self) -> bool:
+        """Return whether the room is suspended in superseded-ACK recovery."""
+        return not self._stopping and self._recovering_superseded
+
+    @property
     def command_available(self) -> bool:
-        """Keep the intent facade reachable during recovery, never arm actuation."""
-        return not self._stopping and (self.available or self._recovering_superseded)
+        """Keep loaded and recovering facades reachable without arming unsafe outputs."""
+        return not self._stopping and (self._ready or self._recovering_superseded)
 
     @property
     def heat_demand(self) -> bool:
@@ -493,6 +543,7 @@ class RoomRuntime:
                     # a retry confirms the entire bank neutral and inputs fresh.
                     self._ready = False
                     self._recovering_superseded = not self._stopping
+                    self._schedule_freshness_timer()
                     self._clear_assist_backoff()
                     self._cancel_retry_timer()
                     self._cancel_timer = async_call_later(
@@ -528,8 +579,11 @@ class RoomRuntime:
 
     async def _async_reconcile_once(self) -> None:
         self._cancel_retry_timer()
-        self._schedule_freshness_timer()
         now = utcnow()
+        self._schedule_freshness_timer(now)
+        snapshot = self._valid_temperature_snapshot(now)
+        self._last_temperature_snapshot = snapshot
+        current_temperature = average_valid_temperatures(value for _, value in snapshot)
         window_open, window_open_elapsed = self._window_status(now)
         assist_retry_remaining = self._assist_retry_remaining_seconds(now)
         preset = self.preset
@@ -539,7 +593,7 @@ class RoomRuntime:
                 mode=self.mode,
                 preset=preset,
                 target_temperature=self.target_temperature,
-                current_temperature=self.current_temperature,
+                current_temperature=current_temperature,
                 window_configured=bool(self.config.window_entity_ids),
                 window_open=window_open,
                 ac_off_elapsed_seconds=self._ac_off_elapsed(now),
@@ -662,12 +716,15 @@ class RoomRuntime:
                 self.hass, decision.retry_after_seconds, self._async_retry
             )
 
-    async def _inputs_authoritative(self) -> bool:
-        if self.current_temperature is None:
-            return False
+    async def _startup_inputs_authoritative(self) -> bool:
         if self.config.window_entity_ids and self._window_open() is None:
             return False
         return await self._actuators.async_inputs_authoritative()
+
+    async def _inputs_authoritative(self) -> bool:
+        if self.current_temperature is None:
+            return False
+        return await self._startup_inputs_authoritative()
 
     def _window_status(self, now: datetime) -> tuple[bool | None, float]:
         """Return aggregated window state and elapsed time since its opening."""
@@ -791,7 +848,7 @@ class RoomRuntime:
         return self._timestamps.elapsed(self._ac_timestamp_key, now)
 
     @callback
-    def _schedule_freshness_timer(self) -> None:
+    def _schedule_freshness_timer(self, now: datetime | None = None) -> None:
         """Reconcile at each source expiry, independently of protection retries."""
         if self._cancel_freshness_timer is not None:
             self._cancel_freshness_timer()
@@ -799,13 +856,16 @@ class RoomRuntime:
         max_age = self.config.temperature_sensor_max_age_seconds
         if max_age is None or not (self._ready or self._recovering_superseded) or self._stopping:
             return
-        now = utcnow()
-        remaining = [
-            max_age - (now - state.last_reported).total_seconds()
-            for entity_id in self.config.temperature_sensor_entity_ids
-            if (state := self.hass.states.get(entity_id)) is not None
-            and (now - state.last_reported).total_seconds() < max_age
-        ]
+        current = utcnow() if now is None else now
+        remaining: list[float] = []
+        for entity_id in self.config.temperature_sensor_entity_ids:
+            state = self.hass.states.get(entity_id)
+            if state is None or self._parse_temperature_state(state) is None:
+                continue
+            reported = getattr(state, "last_reported", state.last_updated)
+            age = (current - reported).total_seconds()
+            if age < max_age:
+                remaining.append(max_age - age)
         if remaining:
             self._cancel_freshness_timer = async_call_later(
                 self.hass, min(remaining), self._async_freshness_expired
@@ -813,13 +873,17 @@ class RoomRuntime:
 
     @callback
     def _async_freshness_expired(self, now: datetime) -> None:
+        del now
         self._cancel_freshness_timer = None
         if self._ready and not self._stopping:
             self.hass.async_create_task(
                 self.async_evaluate(), f"Virtual HVAC source expiry {self.subentry_id}"
             )
         elif self._recovering_superseded and not self._stopping:
-            # The intent-only facade must not retain a now-stale temperature.
+            # The intent-only facade must not retain a now-stale temperature or drop later peers.
+            current = utcnow()
+            self._last_temperature_snapshot = self._valid_temperature_snapshot(current)
+            self._schedule_freshness_timer(current)
             self._notify()
 
     async def _async_recover_superseded(self) -> None:

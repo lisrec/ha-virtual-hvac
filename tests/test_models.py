@@ -172,13 +172,14 @@ def test_temperature_freshness_accepts_bounded_and_unbounded_values() -> None:
 
 
 def test_temperature_freshness_rejects_non_positive_value() -> None:
-    with pytest.raises(ValueError, match="freshness"):
-        RoomConfig(
-            name="Room",
-            temperature_sensor_entity_ids=("sensor.temperature",),
-            heater_entity_ids=("climate.trv",),
-            temperature_sensor_max_age_seconds=0,
-        )
+    for invalid in (0, -1, True, False, float("nan"), 604_801):
+        with pytest.raises(ValueError, match="freshness"):
+            RoomConfig(
+                name="Room",
+                temperature_sensor_entity_ids=("sensor.temperature",),
+                heater_entity_ids=("climate.trv",),
+                temperature_sensor_max_age_seconds=invalid,  # type: ignore[arg-type]
+            )
 
 
 def test_room_rejects_duplicate_temperature_sensors() -> None:

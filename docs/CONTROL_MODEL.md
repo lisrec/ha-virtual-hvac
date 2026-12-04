@@ -27,18 +27,20 @@ Heating and cooling paths are mutually exclusive. Heat assist is still a heating
 
 For each selected sensor:
 
-1. Missing, unknown, unavailable, non-numeric, NaN, and infinite states are invalid.
-2. Readings older than the configured maximum age are invalid.
+1. Missing, unknown, unavailable, non-numeric, NaN, infinite, and unsupported-unit states are excluded.
+2. When `temperature_sensor_max_age_seconds` is explicitly configured, readings at or beyond that age are excluded.
 3. Supported temperature units are converted to Celsius.
-4. Valid finite fresh values are averaged arithmetically.
+4. Remaining usable finite values are averaged arithmetically.
 
-If no valid value remains, the room climate entity is unavailable, heat demand is false, and off outputs are requested.
+Losing one or more temperature sources while at least one usable source remains recomputes the arithmetic mean from the remaining sources without neutralizing active room outputs or unloading the controller. Room climate attributes expose both `valid_temperature_sensor_count` and `configured_temperature_sensor_count` so degraded operation is visible.
 
-The default maximum age is 300 seconds and the configured range is 1–604800 seconds. Freshness uses the source state's authoritative report time when available. An independent expiry timer reevaluates each source at that boundary, even without another state event. Identical temperature reports refresh this timer without resetting protection retries or reapplying an unchanged output. Commission the sensor's actual measurement reporting interval and the Home Assistant integration's state-write behavior to meet this freshness contract; cached temperature fields in unrelated payloads are not proof of a new measurement.
+Only when no usable temperature value remains does that room fail closed: its outputs are neutralized to off, its effective heat demand becomes false, `current_temperature` becomes `null`, and `controller_status` reports `no_valid_temperature`. Its entities remain reachable so the user can inspect status or update intent (for example, turning the room off) without arming actuation, and the room automatically resumes from its preserved intent when any configured temperature source becomes usable again. Unrelated rooms and the controller entry remain operational.
+
+`temperature_sensor_max_age_seconds` is disabled (`null`/empty) by default so devices that legitimately report infrequently or only on change (such as TRVs, battery thermometers, or powered-off air conditioners) do not trigger false shutdowns. When explicitly configured (1–604800 seconds), freshness uses each source state's authoritative report time when available. An independent expiry timer reevaluates each usable source at its boundary without waiting for another state event, tracks the evaluated source snapshot so unchanged reports cannot hide overdue peer expiry or miss a peer returning from expiry, and preserves protection retries and in-flight primary acknowledgements when the effective snapshot is unchanged.
 
 ## Startup barrier
 
-Restored mode, target, and preset are intent only. Runtime starts internally disarmed, neutralizes the shared relay and every room output, requires reported off acknowledgement, validates fresh temperature, configured window state, and all output states, then arms restored intent. Any failed neutralization or non-authoritative required input aborts setup rather than issuing an on request.
+Restored mode, target, and preset are intent only. Runtime starts internally disarmed, neutralizes the shared relay and every room output, requires reported off acknowledgement, validates configured window states and all output states, then arms restored intent. Any failed output neutralization or non-authoritative required output or window state aborts setup (`SETUP_RETRY`) rather than issuing an on request. If a room has no usable temperature source at startup while its outputs are confirmed off and its window inputs are authoritative, setup still completes: that room stays failed closed (`no_valid_temperature`, outputs off, demand false, intent preserved) and resumes automatically when any of its temperature sources becomes usable, while unrelated rooms operate normally.
 
 ## Common interlocks
 
@@ -79,7 +81,7 @@ Heating requests the primary heater when configured. Without a primary heater or
 
 ### Shared-CO boost assist
 
-This applies to shared-CO rooms as well as local heaters, in HEAT and the heating branch of AUTO. Shared assist uses `heat_assist`, publishes shared demand only after room-output acknowledgement, and keeps `heater_active` false: it does not invent a local valve or boiler ACK. The AC receives the unchanged room target, not a higher boost target. Comfort and sleep remain CO-only in shared-CO rooms; disabled, absent or unsupported assist also falls back to CO-only. Configured missing/unknown/unavailable outputs remain fail-closed, not permission to ignore their OFF acknowledgement. Hysteresis, window interlocks, the 300 s default temperature freshness and final whole-bank ACK checks are unchanged. Routine assist reevaluation and target updates do not cycle AC through OFF. Target satisfaction, window blocking, stale input, explicit OFF and unload withdraw both assist and this room's shared demand. They cannot physically stop an always-open floor while another room still requests shared heat.
+This applies to shared-CO rooms as well as local heaters, in HEAT and the heating branch of AUTO. Shared assist uses `heat_assist`, publishes shared demand only after room-output acknowledgement, and keeps `heater_active` false: it does not invent a local valve or boiler ACK. The AC receives the unchanged room target, not a higher boost target. Comfort and sleep remain CO-only in shared-CO rooms; disabled, absent or unsupported assist also falls back to CO-only. Configured missing/unknown/unavailable outputs remain fail-closed, not permission to ignore their OFF acknowledgement. Hysteresis, window interlocks, optional temperature freshness limits, and final whole-bank ACK checks are unchanged. Routine assist reevaluation and target updates do not cycle AC through OFF. Target satisfaction, window blocking, stale input, explicit OFF and unload withdraw both assist and this room's shared demand. They cannot physically stop an always-open floor while another room still requests shared heat.
 
 ## Cooling hysteresis
 

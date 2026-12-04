@@ -149,6 +149,7 @@ async def suspended_room(hass):
             minimum_seconds_cooling_off=30,
             window_entity_ids=("binary_sensor.window",),
             rapid_entity_id="switch.rapid",
+            temperature_sensor_max_age_seconds=300,
         ),
     )
     entered, release = asyncio.Event(), asyncio.Event()

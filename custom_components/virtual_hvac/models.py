@@ -8,6 +8,7 @@ from typing import Any, Self
 
 from .const import (
     CONF_WINDOW_OPEN_DELAY,
+    DEFAULT_TEMPERATURE_MAX_AGE_SECONDS,
     DEFAULT_WINDOW_OPEN_DELAY_MINUTES,
     LEGACY_CONF_AC_ENTITY,
     LEGACY_CONF_AC_MIN_OFF,
@@ -77,7 +78,7 @@ class RoomConfig:
     mode_reversal_guard_seconds: int = 300
     trv_target_offset: float = 1.0
     boost_ac_heat_assist: bool = True
-    temperature_sensor_max_age_seconds: int | None = 300
+    temperature_sensor_max_age_seconds: int | None = DEFAULT_TEMPERATURE_MAX_AGE_SECONDS
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -135,9 +136,11 @@ class RoomConfig:
             raise ValueError("mode reversal guard must be between 0 and 86400 seconds")
         if not 0 <= self.trv_target_offset <= 5.0:
             raise ValueError("TRV target offset must be between 0 and 5.0 degrees")
-        if (
-            self.temperature_sensor_max_age_seconds is not None
-            and not 1 <= self.temperature_sensor_max_age_seconds <= 604_800
+        if self.temperature_sensor_max_age_seconds is not None and (
+            isinstance(self.temperature_sensor_max_age_seconds, bool)
+            or not isinstance(self.temperature_sensor_max_age_seconds, int | float)
+            or not math.isfinite(self.temperature_sensor_max_age_seconds)
+            or not 1 <= self.temperature_sensor_max_age_seconds <= 604_800
         ):
             raise ValueError("temperature sensor freshness must be between 1 and 604800 seconds")
 

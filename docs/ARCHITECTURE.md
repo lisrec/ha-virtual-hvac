@@ -67,7 +67,7 @@ This is **integration-local ownership**, not system-wide exclusivity. Home Assis
 ## Data flow
 
 1. A source state, virtual setting, or protection timer requests room evaluation.
-2. Fresh temperature readings are normalized to Celsius and valid finite values are averaged.
+2. Usable temperature readings (finite, numeric, and within any optional configured maximum age) are normalized to Celsius and averaged arithmetically.
 3. Window inputs are aggregated: any open input wins and supplies the earliest open timestamp; otherwise any indeterminate input makes the interlock unavailable; only all-closed is clear.
 4. Aggregated window state, open elapsed time, virtual mode, target, preset, elapsed times, and control memory form a `ControlInput`.
 5. The pure controller returns one mutually exclusive room decision.
@@ -81,7 +81,7 @@ This is **integration-local ownership**, not system-wide exclusivity. Home Assis
 
 ### Startup
 
-Room listeners are registered before entities are forwarded. Each virtual climate entity restores only intent: its last valid mode, Celsius target, and preset. Intent is stored using HA's native extra restore data separately from availability; an unavailable state published during failed setup must not overwrite HEAT intent with OFF on setup retry. Runtime remains internally disarmed. The startup barrier then neutralizes the shared relay and every room output, requires off acknowledgement, validates fresh temperature, window state, and output states, and only then arms restored intent. Setup fails if the barrier cannot establish a known neutral state.
+Room listeners are registered before entities are forwarded. Each virtual climate entity restores only intent: its last valid mode, Celsius target, and preset. Intent is stored using HA's native extra restore data separately from availability; an unavailable state published during failed setup must not overwrite HEAT intent with OFF on setup retry. Runtime remains internally disarmed. The startup barrier then neutralizes the shared relay and every room output, requires off acknowledgement, validates configured window states and output states, and only then arms restored intent. Setup fails (`SETUP_RETRY`) if the barrier cannot establish a known neutral physical output state or authoritative window state. A room whose temperature sources are all unusable at startup remains safely failed closed (`no_valid_temperature`) with outputs confirmed off and intent preserved, without preventing unrelated rooms or the controller entry from loading.
 
 This internal startup barrier is not a user-selectable shadow mode. During first commissioning, keep physical outputs independently isolated until startup and restored intent have been observed safely.
 

@@ -24,6 +24,7 @@ async def test_shared_heat_safety_cooling_recovery_and_unload(hass, freezer):
     data = dict(subentry.data) | {
         "window_entity_ids": ["binary_sensor.shared_window"],
         "window_open_delay_minutes": 0,
+        "temperature_sensor_max_age_seconds": 301,
     }
     subentry = ConfigSubentry(
         data=MappingProxyType(data),
@@ -64,7 +65,7 @@ async def test_shared_heat_safety_cooling_recovery_and_unload(hass, freezer):
             await hass.async_block_till_done()
             assert room.heat_demand
             assert hass.states.get("climate.test_ac").state == "heat"
-        freezer.tick(timedelta(seconds=301))
+        freezer.tick(timedelta(seconds=302))
         async_fire_time_changed(hass, utcnow())
         await hass.async_block_till_done()
         assert not room.heat_demand

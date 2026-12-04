@@ -191,8 +191,7 @@ async def test_setup_retry_preserves_restored_heat_intent(hass) -> None:
     # SLEEP intent persists, but primary-only heat leaves the AC and its flags OFF.
     assert hass.states.get("switch.test_silent").state == STATE_OFF
     assert await hass.config_entries.async_unload(entry.entry_id)
-    for source in ("sensor.test_temperature_one", "sensor.test_temperature_two"):
-        hass.states.async_set(source, "unavailable")
+    hass.states.async_set("climate.test_heater", "unavailable")
     assert not await hass.config_entries.async_setup(entry.entry_id)
     assert entry.state is ConfigEntryState.SETUP_RETRY
     await hass.async_block_till_done()

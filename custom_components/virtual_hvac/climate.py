@@ -178,14 +178,10 @@ class VirtualRoomClimate(VirtualHVACRoomEntity, ClimateEntity, RestoreEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         return {
             "controller_status": self.room.status,
-            "recovering": self.room.command_available and not self.room.available,
+            "recovering": self.room.recovering,
             "physical_output_status": self.room.physical_status,
-            "valid_temperature_sensor_count": sum(
-                1
-                for entity_id in self.room.config.temperature_sensor_entity_ids
-                if (state := self.hass.states.get(entity_id)) is not None
-                and state.state not in ("unknown", "unavailable")
-            ),
+            "valid_temperature_sensor_count": self.room.valid_temperature_sensor_count,
+            "configured_temperature_sensor_count": self.room.configured_temperature_sensor_count,
         }
 
     @property

@@ -29,7 +29,11 @@ async def test_loaded_facade_accepts_latest_intent_during_recovery(
     set_climate(hass)
     set_climate(hass, "climate.trv", target=19)
     hass.states.async_set("sensor.winter", "18.7", {"unit_of_measurement": "°C"})
-    cfg = room_config(ac_entity_ids=("climate.ac",), heater_entity_ids=("climate.trv",))
+    cfg = room_config(
+        ac_entity_ids=("climate.ac",),
+        heater_entity_ids=("climate.trv",),
+        temperature_sensor_max_age_seconds=300 if blocker == "stale_temperature" else None,
+    )
     sub = ConfigSubentry(
         data=MappingProxyType(cfg.to_mapping()),
         subentry_type="room",
@@ -37,7 +41,11 @@ async def test_loaded_facade_accepts_latest_intent_during_recovery(
         unique_id=None,
     )
     entry = MockConfigEntry(
-        domain="virtual_hvac", data={"name": "Recovery intent"}, subentries_data=[sub.as_dict()]
+        domain="virtual_hvac",
+        version=1,
+        minor_version=6,
+        data={"name": "Recovery intent"},
+        subentries_data=[sub.as_dict()],
     )
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)

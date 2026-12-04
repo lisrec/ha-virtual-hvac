@@ -187,6 +187,7 @@ async def test_boost_withheld_ac_assist_real_ha_facade_and_diagnostics(hass, mon
         diag = await async_get_config_entry_diagnostics(hass, entry)
         assert diag["rooms"][0]["runtime"] == {
             "available": True,
+            "valid_temperature_sensor_count": 1,
             "mode": "heat",
             "preset": "boost",
             "output_mode": "heat",

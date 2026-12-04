@@ -72,7 +72,7 @@ Virtual HVAC does not store credentials or send this data elsewhere.
 
 Diagnostics use an allowlist rather than best-effort redaction. They include only:
 
-- room count and temperature-sensor count;
+- room count, configured temperature-sensor count, and usable temperature-sensor count;
 - whether optional input and output roles are configured;
 - hysteresis, offsets, and protection durations;
 - feature booleans;
