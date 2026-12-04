@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil, floor, isclose, isfinite
 
 from homeassistant.components.climate import (
@@ -22,6 +22,7 @@ from homeassistant.components.climate import (
 )
 from homeassistant.const import (
     ATTR_ENTITY_ID,
+    EVENT_STATE_REPORTED,
     SERVICE_TURN_OFF,
     SERVICE_TURN_ON,
     STATE_OFF,
@@ -30,7 +31,15 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     UnitOfTemperature,
 )
-from homeassistant.core import Event, EventStateChangedData, HomeAssistant, State, split_entity_id
+from homeassistant.core import (
+    Event,
+    EventStateChangedData,
+    EventStateReportedData,
+    HomeAssistant,
+    State,
+    callback,
+    split_entity_id,
+)
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util.unit_conversion import TemperatureConverter
@@ -48,6 +57,7 @@ class ActuationResult:
 
     success: bool
     reason: str | None = None
+    degraded_decision: ControlDecision | None = None
 
 
 async def _async_wait_for_state(
@@ -60,9 +70,12 @@ async def _async_wait_for_state(
         return True
     event = asyncio.Event()
 
-    async def changed(_event: Event[EventStateChangedData]) -> None:
+    @callback
+    def changed(_event: Event[EventStateChangedData]) -> None:
         if predicate(hass.states.get(entity_id)):
             event.set()
+        else:
+            event.clear()
 
     remove = async_track_state_change_event(hass, [entity_id], changed)
     try:
@@ -70,7 +83,7 @@ async def _async_wait_for_state(
             return True
         async with asyncio.timeout(COMMAND_ACK_TIMEOUT):
             await event.wait()
-        return True
+        return predicate(hass.states.get(entity_id))
     except TimeoutError:
         return False
     finally:
@@ -84,15 +97,69 @@ async def _async_call_and_confirm(
     data: dict[str, object],
     entity_id: str,
     predicate: Callable[[State | None], bool],
+    *,
+    require_fresh_ack: bool = False,
 ) -> bool:
     """Issue one bounded service call and require physical-state convergence."""
+    if not require_fresh_ack:
+        try:
+            async with asyncio.timeout(COMMAND_CALL_TIMEOUT):
+                await hass.services.async_call(domain, service, data, blocking=True)
+        except HomeAssistantError, TimeoutError, ValueError:
+            # Downstream integrations may reject their command schema with ValueError.
+            return False
+        return await _async_wait_for_state(hass, entity_id, predicate)
+
+    event = asyncio.Event()
+    fresh_confirmed = False
+
+    @callback
+    def _record_state_update(reported: State | None) -> None:
+        nonlocal fresh_confirmed
+        current = hass.states.get(entity_id)
+        if current is not None and current is reported and predicate(current):
+            fresh_confirmed = True
+            event.set()
+        else:
+            fresh_confirmed = False
+            event.clear()
+
+    @callback
+    def _handle_state_changed(ev: Event[EventStateChangedData]) -> None:
+        _record_state_update(ev.data["new_state"])
+
+    @callback
+    def _handle_state_reported(ev: Event[EventStateReportedData]) -> None:
+        _record_state_update(ev.data["new_state"])
+
+    @callback
+    def _report_filter(event_data: EventStateReportedData) -> bool:
+        return event_data["entity_id"] == entity_id
+
+    remove_changed = async_track_state_change_event(hass, [entity_id], _handle_state_changed)
+    remove_reported = hass.bus.async_listen(
+        EVENT_STATE_REPORTED,
+        _handle_state_reported,
+        event_filter=_report_filter,
+    )
     try:
-        async with asyncio.timeout(COMMAND_CALL_TIMEOUT):
-            await hass.services.async_call(domain, service, data, blocking=True)
-    except HomeAssistantError, TimeoutError, ValueError:
-        # Downstream integrations may reject their command schema with ValueError.
-        return False
-    return await _async_wait_for_state(hass, entity_id, predicate)
+        try:
+            async with asyncio.timeout(COMMAND_CALL_TIMEOUT):
+                await hass.services.async_call(domain, service, data, blocking=True)
+        except HomeAssistantError, TimeoutError, ValueError:
+            # Downstream integrations may reject their command schema with ValueError.
+            return False
+        if fresh_confirmed and predicate(hass.states.get(entity_id)):
+            return True
+        try:
+            async with asyncio.timeout(COMMAND_ACK_TIMEOUT):
+                await event.wait()
+        except TimeoutError:
+            return False
+        return fresh_confirmed and predicate(hass.states.get(entity_id))
+    finally:
+        remove_reported()
+        remove_changed()
 
 
 def _as_finite_float(value: object) -> float | None:
@@ -197,13 +264,15 @@ def _climate_command_temperature(state: State, temperature: float) -> float | No
     return min(grid, key=lambda value: (abs(value - bounded), value))
 
 
-async def async_set_switch_confirmed(hass: HomeAssistant, entity_id: str, enabled: bool) -> bool:
+async def async_set_switch_confirmed(
+    hass: HomeAssistant, entity_id: str, enabled: bool, *, force: bool = False
+) -> bool:
     """Set a switch and require a bounded state acknowledgement."""
     state = hass.states.get(entity_id)
     desired_state = STATE_ON if enabled else STATE_OFF
     if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
         return False
-    if state.state == desired_state:
+    if not force and state.state == desired_state:
         return True
     return await _async_call_and_confirm(
         hass,
@@ -212,6 +281,7 @@ async def async_set_switch_confirmed(hass: HomeAssistant, entity_id: str, enable
         {ATTR_ENTITY_ID: entity_id},
         entity_id,
         lambda current: current is not None and current.state == desired_state,
+        require_fresh_ack=force,
     )
 
 
@@ -254,6 +324,10 @@ class ActuatorAdapter:
                     if output is OutputMode.HEAT_ASSIST and not await self._async_set_ac(
                         HVACMode.HEAT, decision.ac_target_temperature
                     ):
+                        if degraded := await self._async_degrade_heat_assist(
+                            decision, target_temperature
+                        ):
+                            return degraded
                         await self.async_neutralize(target_temperature)
                         return ActuationResult(False, "ac_heat_assist_not_confirmed")
                 else:
@@ -270,9 +344,29 @@ class ActuatorAdapter:
                 decision.rapid if active else False,
                 decision.silent if active else False,
             ):
+                if (
+                    output is OutputMode.HEAT_ASSIST
+                    and decision.heat_demand
+                    and (
+                        degraded := await self._async_degrade_heat_assist(
+                            decision, target_temperature
+                        )
+                    )
+                ):
+                    return degraded
                 await self.async_neutralize(target_temperature)
                 return ActuationResult(False, "preset_output_not_confirmed")
             if not self.outputs_match(decision, target_temperature):
+                if (
+                    output is OutputMode.HEAT_ASSIST
+                    and decision.heat_demand
+                    and (
+                        degraded := await self._async_degrade_heat_assist(
+                            decision, target_temperature
+                        )
+                    )
+                ):
+                    return degraded
                 return ActuationResult(False, "final_output_not_confirmed")
             return ActuationResult(True)
         except HomeAssistantError:
@@ -350,6 +444,67 @@ class ActuatorAdapter:
             and state.state
             == (HVACMode.HEAT if split_entity_id(entity_id)[0] == CLIMATE_DOMAIN else STATE_ON)
             for entity_id in self.config.heater_entity_ids
+        )
+
+    async def _async_degrade_heat_assist(
+        self, decision: ControlDecision, target_temperature: float
+    ) -> ActuationResult | None:
+        """Fall back to local primary-only heat only when auxiliary outputs confirm OFF.
+
+        Shared-only rooms have no room-owned primary heater ACK (heat_demand is only
+        a request to the controller's separate shared-relay arbiter) and remain
+        strictly fail-closed when assist fails.
+        """
+        if not decision.heater_active or not self.config.heater_entity_ids:
+            return None
+        degraded = replace(
+            decision,
+            output_mode=OutputMode.HEAT,
+            ac_target_temperature=None,
+            rapid=False,
+            silent=False,
+            reason="ac_heat_assist_degraded",
+        )
+        if not await self._async_neutralize_assist_outputs():
+            return None
+        if not self.outputs_match(degraded, target_temperature):
+            return None
+        return ActuationResult(
+            True,
+            "ac_heat_assist_degraded",
+            degraded_decision=degraded,
+        )
+
+    async def _async_neutralize_assist_outputs(self) -> bool:
+        """Explicitly cancel AC assist and preset switches, requiring confirmed OFF."""
+        results = [
+            await self._async_set_climate_mode(entity_id, HVACMode.OFF, force=True)
+            for entity_id in self.config.ac_entity_ids
+        ]
+        if self.config.rapid_entity_id is not None:
+            results.append(
+                await async_set_switch_confirmed(
+                    self.hass, self.config.rapid_entity_id, False, force=True
+                )
+            )
+        if self.config.silent_entity_id is not None:
+            results.append(
+                await async_set_switch_confirmed(
+                    self.hass, self.config.silent_entity_id, False, force=True
+                )
+            )
+        aux_entity_ids = tuple(
+            entity_id
+            for entity_id in (
+                *self.config.ac_entity_ids,
+                self.config.rapid_entity_id,
+                self.config.silent_entity_id,
+            )
+            if entity_id is not None
+        )
+        return all(results) and all(
+            (state := self.hass.states.get(entity_id)) is not None and state.state == STATE_OFF
+            for entity_id in aux_entity_ids
         )
 
     async def async_neutralize(self, target_temperature: float) -> ActuationResult:
@@ -486,13 +641,15 @@ class ActuatorAdapter:
                     return False
         return success
 
-    async def _async_set_climate_mode(self, entity_id: str, mode: HVACMode) -> bool:
+    async def _async_set_climate_mode(
+        self, entity_id: str, mode: HVACMode, *, force: bool = False
+    ) -> bool:
         state = self.hass.states.get(entity_id)
         if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return False
         if mode not in state.attributes.get("hvac_modes", []):
             return False
-        if state.state == mode:
+        if not force and state.state == mode:
             return True
         return await _async_call_and_confirm(
             self.hass,
@@ -501,6 +658,7 @@ class ActuatorAdapter:
             {ATTR_ENTITY_ID: entity_id, ATTR_HVAC_MODE: mode},
             entity_id,
             lambda current: current is not None and current.state == mode,
+            require_fresh_ack=force,
         )
 
     def _output_temperature(self, celsius: float) -> float:

@@ -232,14 +232,24 @@ async def test_shared_boost_falls_back_to_co_only_without_usable_assist(hass, fa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "fault", ["mode_ack", "target_ack", "final_bank", "ac_unknown", "ac_unavailable", "ac_missing"]
+    "fault",
+    [
+        "mode_ack",
+        "target_ack",
+        "final_bank",
+        "ac_off_unconfirmed",
+        "ac_unknown",
+        "ac_unavailable",
+        "ac_missing",
+    ],
 )
 async def test_shared_boost_unconfirmed_ac_withdraws_demand(hass, monkeypatch, fault):
     shared_devices(hass)
     monkeypatch.setattr("custom_components.virtual_hvac.actuators.COMMAND_ACK_TIMEOUT", 0.01)
     runtime, room = await start_shared_controller(hass)
     try:
-        # First acknowledge shared CO so a later failed assist must withdraw it.
+        # Shared-only rooms have no room-owned local heater ACK, so any assist failure
+        # must fail closed and withdraw demand rather than publishing primary-only status.
         await room.async_set_target_temperature(24)
         await room.async_set_mode(VirtualMode.HEAT)
         assert room.heat_demand
@@ -248,7 +258,9 @@ async def test_shared_boost_unconfirmed_ac_withdraws_demand(hass, monkeypatch, f
         async def mode(call):
             old = hass.states.get(call.data["entity_id"])
             desired = call.data["hvac_mode"]
-            if desired == "heat" and fault == "mode_ack":
+            if desired == "heat" and fault in ("mode_ack", "ac_off_unconfirmed"):
+                return
+            if desired == "off" and fault == "ac_off_unconfirmed":
                 return
             hass.states.async_set(old.entity_id, desired, old.attributes)
 
@@ -269,22 +281,40 @@ async def test_shared_boost_unconfirmed_ac_withdraws_demand(hass, monkeypatch, f
         hass.services.async_register("climate", "set_hvac_mode", mode)
         hass.services.async_register("climate", "set_temperature", target)
         hass.services.async_register("switch", "turn_on", rapid)
-        if fault.startswith("ac_"):
+        if fault.startswith("ac_") and fault != "ac_off_unconfirmed":
             old = hass.states.get("climate.ac")
             if fault == "ac_missing":
                 hass.states.async_remove("climate.ac")
             else:
                 hass.states.async_set("climate.ac", fault.removeprefix("ac_"), old.attributes)
             await hass.async_block_till_done()
+        elif fault == "ac_off_unconfirmed":
+            # Make AC heat succeed and target fail, then refuse OFF so aux neutral cannot confirm.
+            async def stuck_mode(call):
+                old = hass.states.get(call.data["entity_id"])
+                desired = call.data["hvac_mode"]
+                if desired == "off":
+                    return
+                hass.states.async_set(old.entity_id, desired, old.attributes)
+
+            async def drop_target(call):
+                return
+
+            hass.services.async_register("climate", "set_hvac_mode", stuck_mode)
+            hass.services.async_register("climate", "set_temperature", drop_target)
         await room.async_set_preset(Preset.BOOST)
         await hass.async_block_till_done()
         assert not room.heat_demand
         assert not runtime.aggregate_heat_demand
         assert room.decision.output_mode is OutputMode.OFF
         assert not room.decision.heater_active
+        assert room.status != "ac_heat_assist_degraded"
         assert room.physical_status != "outputs_confirmed"
+        assert room.physical_status != "outputs_degraded_primary_only"
         assert hass.states.get("switch.rapid").state == "off"
-        if not fault.startswith("ac_"):
+        if fault == "ac_off_unconfirmed":
+            assert hass.states.get("climate.ac").state == "heat"
+        elif not fault.startswith("ac_"):
             assert hass.states.get("climate.ac").state == "off"
     finally:
         # Restore authoritative telemetry only after disarming the room.

@@ -17,6 +17,7 @@ _SAFE_ROOM_STATUSES = frozenset(
         "ac_minimum_on",
         "ac_minimum_off",
         "ac_heat_not_confirmed",
+        "ac_heat_assist_degraded",
         "ac_heat_assist_not_confirmed",
         "ac_heat_unavailable",
         "ac_stop_not_confirmed",
@@ -56,6 +57,7 @@ _SAFE_ROOM_STATUSES = frozenset(
 _SAFE_ROOM_PHYSICAL_STATUSES = frozenset(
     {
         "outputs_confirmed",
+        "outputs_degraded_primary_only",
         "outputs_neutral",
         "outputs_neutral_after_failure",
         "physical_neutralization_failed",

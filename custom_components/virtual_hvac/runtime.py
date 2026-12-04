@@ -6,7 +6,7 @@ import asyncio
 import math
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from homeassistant.const import (
     EVENT_STATE_REPORTED,
@@ -92,6 +92,8 @@ class RoomRuntime:
         self._recovering_superseded = False
         self._actuating = False
         self._command_failures = 0
+        self._assist_failures = 0
+        self._assist_retry_at: datetime | None = None
 
     @property
     def _output_timestamp_key(self) -> str:
@@ -148,7 +150,7 @@ class RoomRuntime:
             self._ready = True
             self.physical_status = "outputs_neutral"
         await self.async_evaluate()
-        return self.physical_status == "outputs_confirmed"
+        return self.physical_status in ("outputs_confirmed", "outputs_degraded_primary_only")
 
     @callback
     def _disarm(self) -> None:
@@ -157,6 +159,7 @@ class RoomRuntime:
         self._recovering_superseded = False
         self._ready = False
         self._generation += 1
+        self._clear_assist_backoff()
         self._cancel_retry_timer()
         if self._cancel_freshness_timer is not None:
             self._cancel_freshness_timer()
@@ -490,6 +493,7 @@ class RoomRuntime:
                     # a retry confirms the entire bank neutral and inputs fresh.
                     self._ready = False
                     self._recovering_superseded = not self._stopping
+                    self._clear_assist_backoff()
                     self._cancel_retry_timer()
                     self._cancel_timer = async_call_later(
                         self.hass, min(5 * 2**self._command_failures, 60), self._async_retry
@@ -527,10 +531,13 @@ class RoomRuntime:
         self._schedule_freshness_timer()
         now = utcnow()
         window_open, window_open_elapsed = self._window_status(now)
+        assist_retry_remaining = self._assist_retry_remaining_seconds(now)
+        preset = self.preset
+        ac_heating_supported = self._ac_heating_supported()
         decision = self._controller.decide(
             ControlInput(
                 mode=self.mode,
-                preset=self.preset,
+                preset=preset,
                 target_temperature=self.target_temperature,
                 current_temperature=self.current_temperature,
                 window_configured=bool(self.config.window_entity_ids),
@@ -539,24 +546,31 @@ class RoomRuntime:
                 mode_elapsed_seconds=self._timestamps.elapsed(self._output_timestamp_key, now),
                 window_open_elapsed_seconds=window_open_elapsed,
                 ac_on_elapsed_seconds=self._ac_on_elapsed(now),
-                ac_heating_supported=self._ac_heating_supported(),
+                ac_heating_supported=ac_heating_supported,
+                ac_heat_assist_retry_after_seconds=assist_retry_remaining,
             ),
             self._memory,
         )
         previous_decision = self.decision
         previous_output = previous_decision.output_mode
+        was_ac_active = self._physical_ac_active()
         confirmed_at: datetime | None = None
         self._actuating = True
         try:
             actuation = await self._actuators.async_apply(decision, self.target_temperature)
         finally:
             self._actuating = False
+        if self._stopping:
+            return
         if not actuation.success:
             self._actuating = True
             try:
                 neutral = await self._actuators.async_neutralize(self.target_temperature)
             finally:
                 self._actuating = False
+            if self._stopping:
+                return
+            self._clear_assist_backoff()
             decision = replace(
                 decision,
                 output_mode=OutputMode.OFF,
@@ -574,18 +588,63 @@ class RoomRuntime:
             )
             if neutral.success:
                 confirmed_at = utcnow()
+        elif actuation.degraded_decision is not None:
+            self._command_failures = 0
+            confirmed_at = utcnow()
+            delay = min(30 * 2**self._assist_failures, 300)
+            self._assist_failures = min(self._assist_failures + 1, 4)
+            self._assist_retry_at = confirmed_at + timedelta(seconds=delay)
+            degraded_reason = (
+                decision.reason
+                if decision.reason == "window_open_delay_active"
+                else "ac_heat_assist_degraded"
+            )
+            retry_after = (
+                min(decision.retry_after_seconds, delay)
+                if decision.retry_after_seconds is not None
+                else delay
+            )
+            decision = replace(
+                actuation.degraded_decision,
+                reason=degraded_reason,
+                retry_after_seconds=retry_after,
+            )
+            self.physical_status = "outputs_degraded_primary_only"
         else:
             self._command_failures = 0
-            self.physical_status = "outputs_confirmed"
             confirmed_at = utcnow()
+            staying_degraded = (
+                assist_retry_remaining is not None
+                and decision.output_mode is OutputMode.HEAT
+                and decision.heat_demand
+                and decision.heater_active
+                and bool(self.config.heater_entity_ids)
+                and preset is Preset.BOOST
+                and self.config.boost_ac_heat_assist
+                and ac_heating_supported
+            )
+            if staying_degraded:
+                self.physical_status = "outputs_degraded_primary_only"
+            else:
+                self._clear_assist_backoff()
+                self.physical_status = "outputs_confirmed"
         if confirmed_at is not None and not actuation.success:
             # A failed path may have partially actuated before confirmed neutralization.
             self._timestamps.record(self._output_timestamp_key, confirmed_at)
             if self.config.ac_entity_ids:
                 self._timestamps.record(self._ac_timestamp_key, confirmed_at)
-        elif confirmed_at is not None and decision.output_mode != previous_output:
-            self._timestamps.record(self._output_timestamp_key, confirmed_at)
-            if self._decision_uses_ac(previous_decision) != self._decision_uses_ac(decision):
+        elif confirmed_at is not None:
+            if decision.output_mode != previous_output:
+                self._timestamps.record(self._output_timestamp_key, confirmed_at)
+            if self.config.ac_entity_ids and (
+                actuation.degraded_decision is not None
+                or (
+                    decision.output_mode != previous_output
+                    and self._decision_uses_ac(previous_decision)
+                    != self._decision_uses_ac(decision)
+                )
+                or (was_ac_active and not self._decision_uses_ac(decision))
+            ):
                 self._timestamps.record(self._ac_timestamp_key, confirmed_at)
         last_active = self._memory.last_output_mode
         if decision.output_mode is not OutputMode.OFF:
@@ -813,6 +872,19 @@ class RoomRuntime:
             )
         )
         self.hass.async_create_task(retry, f"Virtual HVAC room retry {self.subentry_id}")
+
+    def _assist_retry_remaining_seconds(self, now: datetime) -> int | None:
+        """Return whole seconds left before retrying degraded BOOST AC assist."""
+        if self._assist_retry_at is None:
+            return None
+        remaining = (self._assist_retry_at - now).total_seconds()
+        if remaining <= 0:
+            return None
+        return math.ceil(remaining)
+
+    def _clear_assist_backoff(self) -> None:
+        self._assist_failures = 0
+        self._assist_retry_at = None
 
     @callback
     def _cancel_retry_timer(self) -> None:
