@@ -4,4 +4,4 @@ pytest-homeassistant-custom-component @ git+https://github.com/MatthewFlamm/pyte
 # This fixture owns the exact pytest / pytest-asyncio pins; do not override.
 pytest-cov==7.1.0
 ruff==0.17.6
-mypy==2.4.1
+mypy==2.5.0
